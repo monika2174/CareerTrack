@@ -40,7 +40,4 @@ services:
         destination: /index.html
     envVars:
       - key: VITE_API_URL
-        fromService:
-          type: web
-          name: careertrack-backend
-          property: url
+        value: https://careertrack-backend.onrender.com

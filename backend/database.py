@@ -9,12 +9,20 @@ load_dotenv()
 
 def get_db_connection():
     try:
-        connection = mysql.connector.connect(
-            host=os.getenv("DB_HOST"),
-            user=os.getenv("DB_USER"),
-            password=os.getenv("DB_PASSWORD"),
-            database=os.getenv("DB_NAME")
-        )
+        db_port = int(os.getenv("DB_PORT", "3306"))
+        connect_kwargs = {
+            "host": os.getenv("DB_HOST"),
+            "port": db_port,
+            "user": os.getenv("DB_USER"),
+            "password": os.getenv("DB_PASSWORD"),
+            "database": os.getenv("DB_NAME"),
+        }
+
+        ssl_disabled = os.getenv("DB_SSL_DISABLED", "").strip().lower()
+        if ssl_disabled in ("1", "true", "yes"):
+            connect_kwargs["ssl_disabled"] = True
+
+        connection = mysql.connector.connect(**connect_kwargs)
 
         return connection
 

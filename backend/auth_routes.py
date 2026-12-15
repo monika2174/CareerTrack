@@ -1,9 +1,11 @@
 
 import re
 
+import psycopg2
+from psycopg2.extras import RealDictCursor
+
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, field_validator
-from mysql.connector.errors import IntegrityError
 
 from database import get_db_connection
 from auth import (
@@ -45,7 +47,6 @@ class RegisterData(BaseModel):
     def validate_name(cls, value):
         if not value or not value.strip():
             raise ValueError("Full name cannot be empty")
-
         return value.strip()
 
     @field_validator("email")
@@ -63,7 +64,6 @@ class RegisterData(BaseModel):
             raise ValueError(
                 "Password must contain at least 8 characters"
             )
-
         return value
 
 
@@ -85,7 +85,6 @@ class LoginData(BaseModel):
     def validate_password(cls, value):
         if not value:
             raise ValueError("Password cannot be empty")
-
         return value
 
 
@@ -96,11 +95,12 @@ class LoginData(BaseModel):
 @router.post("/register")
 def register_user(user: RegisterData):
 
-    db = get_db_connection()
+    db = None
     cursor = None
 
     try:
-        cursor = db.cursor()
+        db = get_db_connection()
+        cursor = db.cursor(cursor_factory=RealDictCursor)
 
         cursor.execute(
             "SELECT id FROM users WHERE email = %s",
@@ -121,40 +121,47 @@ def register_user(user: RegisterData):
             INSERT INTO users
             (full_name, email, password_hash)
             VALUES (%s, %s, %s)
+            RETURNING id
         """
 
-        values = (
-            user.full_name,
-            user.email,
-            hashed_password
+        cursor.execute(
+            query,
+            (
+                user.full_name,
+                user.email,
+                hashed_password
+            )
         )
 
-        cursor.execute(query, values)
+        new_user = cursor.fetchone()
         db.commit()
-
-        new_user_id = cursor.lastrowid
 
         return {
             "message": "Registration successful!",
-            "user_id": new_user_id,
+            "user_id": new_user["id"],
             "full_name": user.full_name,
             "email": user.email
         }
 
     except HTTPException:
-        db.rollback()
+        if db:
+            db.rollback()
         raise
 
-    except IntegrityError:
-        db.rollback()
+    except psycopg2.IntegrityError:
+        if db:
+            db.rollback()
 
         raise HTTPException(
             status_code=409,
             detail="Email is already registered"
         )
 
-    except Exception:
-        db.rollback()
+    except Exception as error:
+        if db:
+            db.rollback()
+
+        print("Registration error:", error)
 
         raise HTTPException(
             status_code=500,
@@ -165,7 +172,7 @@ def register_user(user: RegisterData):
         if cursor:
             cursor.close()
 
-        if db and db.is_connected():
+        if db and not db.closed:
             db.close()
 
 
@@ -176,11 +183,12 @@ def register_user(user: RegisterData):
 @router.post("/login")
 def login_user(user: LoginData):
 
-    db = get_db_connection()
+    db = None
     cursor = None
 
     try:
-        cursor = db.cursor(dictionary=True)
+        db = get_db_connection()
+        cursor = db.cursor(cursor_factory=RealDictCursor)
 
         cursor.execute(
             """
@@ -233,7 +241,9 @@ def login_user(user: LoginData):
     except HTTPException:
         raise
 
-    except Exception:
+    except Exception as error:
+        print("Login error:", error)
+
         raise HTTPException(
             status_code=500,
             detail="Login failed. Please try again."
@@ -243,5 +253,5 @@ def login_user(user: LoginData):
         if cursor:
             cursor.close()
 
-        if db and db.is_connected():
+        if db and not db.closed:
             db.close()

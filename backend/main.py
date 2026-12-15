@@ -1,14 +1,16 @@
 
+import os
+import re
+
 from contextlib import asynccontextmanager
 from datetime import date, time, datetime
 from urllib.parse import urlparse
 from typing import Optional
-import os
-import re
 
 from fastapi import FastAPI, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, field_validator, model_validator
+from psycopg2.extras import RealDictCursor
 
 from database import get_db_connection
 from auth_routes import router as auth_router
@@ -22,7 +24,7 @@ from auth import get_current_user
 SCHEMA_STATEMENTS = [
     """
     CREATE TABLE IF NOT EXISTS users (
-        id INT AUTO_INCREMENT PRIMARY KEY,
+        id SERIAL PRIMARY KEY,
         full_name VARCHAR(255) NOT NULL,
         email VARCHAR(255) NOT NULL UNIQUE,
         password_hash VARCHAR(255) NOT NULL,
@@ -31,7 +33,7 @@ SCHEMA_STATEMENTS = [
     """,
     """
     CREATE TABLE IF NOT EXISTS applications (
-        id INT AUTO_INCREMENT PRIMARY KEY,
+        id SERIAL PRIMARY KEY,
         company_name VARCHAR(255) NOT NULL,
         job_role VARCHAR(255) NOT NULL,
         location VARCHAR(255) DEFAULT '',
@@ -41,30 +43,26 @@ SCHEMA_STATEMENTS = [
         salary VARCHAR(100) DEFAULT '',
         job_link TEXT,
         notes TEXT,
-        user_id INT NOT NULL,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        CONSTRAINT fk_applications_user
-            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )
     """,
     """
     CREATE TABLE IF NOT EXISTS profile (
-        id INT AUTO_INCREMENT PRIMARY KEY,
+        id SERIAL PRIMARY KEY,
         full_name VARCHAR(255) NOT NULL,
         email VARCHAR(255) NOT NULL,
         qualification VARCHAR(255) DEFAULT '',
         college VARCHAR(255) DEFAULT '',
         skills TEXT,
         objective TEXT,
-        user_id INT NOT NULL UNIQUE,
-        CONSTRAINT fk_profile_user
-            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE
     )
     """,
     """
     CREATE TABLE IF NOT EXISTS interviews (
-        id INT AUTO_INCREMENT PRIMARY KEY,
-        application_id INT NULL,
+        id SERIAL PRIMARY KEY,
+        application_id INTEGER REFERENCES applications(id) ON DELETE SET NULL,
         company_name VARCHAR(255) NOT NULL,
         job_role VARCHAR(255) NOT NULL,
         interview_date DATE NOT NULL,
@@ -74,49 +72,52 @@ SCHEMA_STATEMENTS = [
         meeting_link TEXT,
         status VARCHAR(50) NOT NULL DEFAULT 'Scheduled',
         feedback TEXT,
-        user_id INT NOT NULL,
-        CONSTRAINT fk_interviews_application
-            FOREIGN KEY (application_id) REFERENCES applications(id) ON DELETE SET NULL,
-        CONSTRAINT fk_interviews_user
-            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE
     )
     """,
     """
     CREATE TABLE IF NOT EXISTS reminders (
-        id INT AUTO_INCREMENT PRIMARY KEY,
+        id SERIAL PRIMARY KEY,
         title VARCHAR(255) NOT NULL,
         description TEXT,
         reminder_date DATE NOT NULL,
         reminder_time VARCHAR(20) NOT NULL,
         reminder_type VARCHAR(50) NOT NULL DEFAULT 'Interview',
-        application_id INT NULL,
+        application_id INTEGER REFERENCES applications(id) ON DELETE SET NULL,
         status VARCHAR(50) NOT NULL DEFAULT 'Pending',
-        user_id INT NOT NULL,
-        CONSTRAINT fk_reminders_application
-            FOREIGN KEY (application_id) REFERENCES applications(id) ON DELETE SET NULL,
-        CONSTRAINT fk_reminders_user
-            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE
     )
     """,
 ]
 
 
 def init_database():
-    """Create required MySQL tables on startup if they do not exist."""
+    """Create required PostgreSQL tables on startup."""
     db = None
     cursor = None
+
     try:
         db = get_db_connection()
         cursor = db.cursor()
+
         for statement in SCHEMA_STATEMENTS:
             cursor.execute(statement)
+
         db.commit()
+        print("PostgreSQL database initialized successfully.")
+
     except Exception as error:
-        print("Database initialization skipped/failed:", error)
+        if db and not db.closed:
+            db.rollback()
+
+        print("Database initialization failed:", error)
+        raise
+
     finally:
         if cursor:
             cursor.close()
-        if db and db.is_connected():
+
+        if db and not db.closed:
             db.close()
 
 
@@ -149,17 +150,29 @@ def build_cors_origins():
         "http://localhost:5174",
         "http://127.0.0.1:5174",
     ]
+
     extra_origins = ",".join(
-        filter(None, [os.getenv("CORS_ORIGINS", ""), os.getenv("FRONTEND_URL", "")])
+        filter(
+            None,
+            [
+                os.getenv("CORS_ORIGINS", ""),
+                os.getenv("FRONTEND_URL", "")
+            ]
+        )
     )
+
     for raw_origin in extra_origins.split(","):
         origin = raw_origin.strip().rstrip("/")
+
         if not origin:
             continue
+
         if not origin.startswith(("http://", "https://")):
             origin = f"https://{origin}"
+
         if origin not in origins:
             origins.append(origin)
+
     return origins
 
 
@@ -188,7 +201,7 @@ def close_database(cursor, db):
     if cursor:
         cursor.close()
 
-    if db and db.is_connected():
+    if db and not db.closed:
         db.close()
 
 
@@ -306,10 +319,7 @@ class Application(BaseModel):
     @classmethod
     def validate_application_date(cls, value):
         if value:
-            parsed_date = validate_date(
-                value,
-                "Application date"
-            )
+            parsed_date = validate_date(value, "Application date")
 
             if parsed_date > date.today():
                 raise ValueError(
@@ -372,9 +382,7 @@ class ProfileData(BaseModel):
         email_pattern = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
 
         if not re.match(email_pattern, value):
-            raise ValueError(
-                "Please enter a valid email address"
-            )
+            raise ValueError("Please enter a valid email address")
 
         return value
 
@@ -556,7 +564,7 @@ def get_applications(
     cursor = None
 
     try:
-        cursor = db.cursor(dictionary=True)
+        cursor = db.cursor(cursor_factory=RealDictCursor)
 
         cursor.execute(
             """
@@ -583,7 +591,7 @@ def add_application(
     cursor = None
 
     try:
-        cursor = db.cursor()
+        cursor = db.cursor(cursor_factory=RealDictCursor)
 
         query = """
             INSERT INTO applications
@@ -593,6 +601,7 @@ def add_application(
                 salary, job_link, notes, user_id
             )
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
         """
 
         values = (
@@ -609,11 +618,12 @@ def add_application(
         )
 
         cursor.execute(query, values)
+        new_application = cursor.fetchone()
         db.commit()
 
         return {
             "message": "Application added successfully!",
-            "application_id": cursor.lastrowid
+            "application_id": new_application["id"]
         }
 
     except Exception:
@@ -634,7 +644,7 @@ def update_application(
     cursor = None
 
     try:
-        cursor = db.cursor()
+        cursor = db.cursor(cursor_factory=RealDictCursor)
 
         cursor.execute(
             """
@@ -746,7 +756,7 @@ def get_profile(
     cursor = None
 
     try:
-        cursor = db.cursor(dictionary=True)
+        cursor = db.cursor(cursor_factory=RealDictCursor)
 
         cursor.execute(
             """
@@ -782,7 +792,7 @@ def save_profile(
     cursor = None
 
     try:
-        cursor = db.cursor()
+        cursor = db.cursor(cursor_factory=RealDictCursor)
 
         cursor.execute(
             """
@@ -873,7 +883,7 @@ def get_interviews(
     cursor = None
 
     try:
-        cursor = db.cursor(dictionary=True)
+        cursor = db.cursor(cursor_factory=RealDictCursor)
 
         cursor.execute(
             """
@@ -911,7 +921,7 @@ def add_interview(
     cursor = None
 
     try:
-        cursor = db.cursor()
+        cursor = db.cursor(cursor_factory=RealDictCursor)
 
         check_application_ownership(
             cursor,
@@ -933,6 +943,7 @@ def add_interview(
                 user_id
             )
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
         """
 
         values = (
@@ -948,11 +959,12 @@ def add_interview(
         )
 
         cursor.execute(query, values)
+        new_interview = cursor.fetchone()
         db.commit()
 
         return {
             "message": "Interview added successfully!",
-            "interview_id": cursor.lastrowid
+            "interview_id": new_interview["id"]
         }
 
     except Exception:
@@ -1014,7 +1026,7 @@ def get_reminders(
     cursor = None
 
     try:
-        cursor = db.cursor(dictionary=True)
+        cursor = db.cursor(cursor_factory=RealDictCursor)
 
         cursor.execute(
             """
@@ -1049,7 +1061,7 @@ def add_reminder(
     cursor = None
 
     try:
-        cursor = db.cursor()
+        cursor = db.cursor(cursor_factory=RealDictCursor)
 
         check_application_ownership(
             cursor,
@@ -1069,6 +1081,7 @@ def add_reminder(
                 user_id
             )
             VALUES (%s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
         """
 
         values = (
@@ -1082,11 +1095,12 @@ def add_reminder(
         )
 
         cursor.execute(query, values)
+        new_reminder = cursor.fetchone()
         db.commit()
 
         return {
             "message": "Reminder added successfully!",
-            "reminder_id": cursor.lastrowid
+            "reminder_id": new_reminder["id"]
         }
 
     except Exception:

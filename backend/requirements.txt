@@ -1,6 +1,7 @@
+
 fastapi
 uvicorn[standard]
-mysql-connector-python
 python-dotenv
 python-jose[cryptography]
 pwdlib[argon2]
+psycopg2-binary
